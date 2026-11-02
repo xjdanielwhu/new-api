@@ -96,6 +96,42 @@ func TestRedisUserRateLimiterUsesSharedFixedWindow(t *testing.T) {
 	assert.Equal(t, 23*time.Second, redisServer.TTL(key))
 }
 
+func TestRedisRegistrationRateLimiterUsesDedicatedBucket(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	redisServer, _ := useRateLimitMiniRedis(t)
+
+	previousEnable, previousNum, previousDuration := common.RegistrationRateLimitEnable, common.RegistrationRateLimitNum, common.RegistrationRateLimitDuration
+	t.Cleanup(func() {
+		common.RegistrationRateLimitEnable, common.RegistrationRateLimitNum, common.RegistrationRateLimitDuration = previousEnable, previousNum, previousDuration
+	})
+	common.RegistrationRateLimitEnable, common.RegistrationRateLimitNum, common.RegistrationRateLimitDuration = true, 2, 29
+
+	router := gin.New()
+	require.NoError(t, router.SetTrustedProxies(nil))
+	router.GET("/register", RegistrationRateLimit(), func(c *gin.Context) {
+		c.Status(http.StatusNoContent)
+	})
+	router.GET("/critical", CriticalRateLimit(), func(c *gin.Context) {
+		c.Status(http.StatusNoContent)
+	})
+
+	const clientIP = "192.0.2.25"
+	remoteAddr := clientIP + ":12345"
+	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/register", remoteAddr).Code)
+	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/register", remoteAddr).Code)
+	limitedResponse := performRateLimitRequest(router, "/register", remoteAddr)
+	assert.Equal(t, http.StatusTooManyRequests, limitedResponse.Code)
+	assert.Equal(t, "29", limitedResponse.Header().Get("Retry-After"))
+
+	registrationKey := redisIPRateLimitKey("REG", clientIP)
+	count, err := redisServer.Get(registrationKey)
+	require.NoError(t, err)
+	assert.Equal(t, "3", count)
+	assert.Equal(t, 29*time.Second, redisServer.TTL(registrationKey))
+	assert.False(t, redisServer.Exists(redisIPRateLimitKey("CT", clientIP)))
+	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/critical", remoteAddr).Code)
+}
+
 func TestRedisEmailVerificationRateLimiterPreservesResponseAndTTL(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	redisServer, _ := useRateLimitMiniRedis(t)
@@ -217,6 +253,9 @@ func TestRedisFailurePolicies(t *testing.T) {
 	router.GET("/email", EmailVerificationRateLimit(), func(c *gin.Context) {
 		c.Status(http.StatusNoContent)
 	})
+	router.GET("/register", RegistrationRateLimit(), func(c *gin.Context) {
+		c.Status(http.StatusNoContent)
+	})
 
 	ipResponse := performRateLimitRequest(router, "/ip", "192.0.2.60:12345")
 	assert.Equal(t, http.StatusInternalServerError, ipResponse.Code)
@@ -225,6 +264,7 @@ func TestRedisFailurePolicies(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, userResponse.Code)
 	assert.Empty(t, userResponse.Body.String())
 	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/email", "192.0.2.62:12345").Code)
+	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/register", "192.0.2.63:12345").Code)
 }
 
 func TestGlobalWebRateLimitCountsFrontendFilesInStaticBucket(t *testing.T) {

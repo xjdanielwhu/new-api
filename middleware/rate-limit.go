@@ -194,6 +194,39 @@ func CriticalRateLimit() func(c *gin.Context) {
 	return defNext
 }
 
+// RegistrationRateLimit isolates account creation from the shared critical
+// bucket. Redis remains the distributed source of truth, while a local
+// fallback keeps registration available during a transient cache outage.
+func RegistrationRateLimit() func(c *gin.Context) {
+	if !common.RegistrationRateLimitEnable {
+		return defNext
+	}
+	// It's safe to call multi times.
+	inMemoryRateLimiter.Init(common.RateLimitKeyExpirationDuration)
+	if !common.RedisEnabled {
+		return func(c *gin.Context) {
+			memoryRateLimiter(c, common.RegistrationRateLimitNum, common.RegistrationRateLimitDuration, "REG")
+		}
+	}
+	return func(c *gin.Context) {
+		key := redisIPRateLimitKey("REG", c.ClientIP())
+		allowed, _, ttlSeconds, err := redisFixedWindowTake(
+			c.Request.Context(),
+			key,
+			common.RegistrationRateLimitNum,
+			common.RegistrationRateLimitDuration,
+		)
+		if err != nil {
+			logger.LogError(c.Request.Context(), common.LogText("registration rate limit Redis fallback (key=%s): %v", key, err))
+			memoryRateLimiter(c, common.RegistrationRateLimitNum, common.RegistrationRateLimitDuration, "REG")
+			return
+		}
+		if !allowed {
+			writeRateLimited(c, ttlSeconds)
+		}
+	}
+}
+
 func UserCriticalRateLimit(scope string) func(c *gin.Context) {
 	if !common.CriticalRateLimitEnable {
 		return defNext
