@@ -86,6 +86,13 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		}
 	}
 
+	if finalizer, ok := adaptor.(relaychannel.ResponsesRequestFinalizer); ok {
+		jsonData, err = finalizer.FinalizeResponsesRequest(info, jsonData)
+		if err != nil {
+			return nil, nil, nil, newConvertRequestFailedError(c, info, err)
+		}
+	}
+
 	// 纯文本模型（智谱 glm-5.3）的 responses 请求在发送上游前主动剥离图片内容：
 	// base64 图片会使请求体膨胀到超过上游上限，上游以 context_length_exceeded
 	// 拒绝，客户端收到该错误码会把会话永久标记为上下文已满（不可恢复），

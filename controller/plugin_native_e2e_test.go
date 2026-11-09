@@ -87,7 +87,7 @@ func TestKlingNativeRouteSubmitPollSettleAndQuery(t *testing.T) {
 	common.LogConsumeEnabled = false
 	common.RedisEnabled = false
 	previousModelRatios := ratio_setting.ModelRatio2JSONString()
-	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"kling-v1":1}`))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"kling-v3":1}`))
 	t.Cleanup(func() {
 		model.DB = previousDB
 		model.LOG_DB = previousLogDB
@@ -116,7 +116,7 @@ func TestKlingNativeRouteSubmitPollSettleAndQuery(t *testing.T) {
 				http.Error(w, "read request", http.StatusInternalServerError)
 				return
 			}
-			assert.Contains(t, string(body), `"model_name":"kling-v1"`)
+			assert.Contains(t, string(body), `"model_name":"kling-v3"`)
 			_, _ = io.WriteString(w, `{"code":0,"message":"","data":{"task_id":"kling-private-1","task_status":"submitted"}}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/kling/v1/videos/text2video/kling-private-1":
 			queryCalls.Add(1)
@@ -133,7 +133,7 @@ func TestKlingNativeRouteSubmitPollSettleAndQuery(t *testing.T) {
 		Key:     "sk-test",
 		BaseURL: &upstream.URL,
 		Status:  common.ChannelStatusEnabled,
-		Models:  "kling-v1",
+		Models:  "kling-v3",
 		Group:   "default",
 	}
 	require.NoError(t, database.Create(&channel).Error)
@@ -149,7 +149,7 @@ func TestKlingNativeRouteSubmitPollSettleAndQuery(t *testing.T) {
 	submitContext.Request = httptest.NewRequest(
 		http.MethodPost,
 		"/kling/v1/videos/text2video",
-		bytes.NewBufferString(`{"model_name":"kling-v1","prompt":"a lighthouse"}`),
+		bytes.NewBufferString(`{"model_name":"kling-v3","prompt":"a lighthouse"}`),
 	)
 	submitContext.Request.Header.Set("Content-Type", "application/json")
 	submitContext.Set(pluginruntime.ContextKeyPinnedRoute, pluginruntime.PinnedRoute{
@@ -165,9 +165,9 @@ func TestKlingNativeRouteSubmitPollSettleAndQuery(t *testing.T) {
 
 	middleware.PrepareTaskPluginRoute()(submitContext)
 	require.False(t, submitContext.IsAborted(), submitRecorder.Body.String())
-	require.Equal(t, "kling-v1", submitContext.GetString("resolved_task_model"))
+	require.Equal(t, "kling-v3", submitContext.GetString("resolved_task_model"))
 	require.Equal(t, "text_to_video", submitContext.GetString("task_action"))
-	require.Nil(t, middleware.SetupContextForSelectedChannel(submitContext, &channel, "kling-v1"))
+	require.Nil(t, middleware.SetupContextForSelectedChannel(submitContext, &channel, "kling-v3"))
 
 	billing := &nativeRouteBilling{userID: 7}
 	relayInfo := &relaycommon.RelayInfo{
@@ -176,7 +176,7 @@ func TestKlingNativeRouteSubmitPollSettleAndQuery(t *testing.T) {
 		UsingGroup:      "default",
 		UserQuota:       1_000_000,
 		TokenGroup:      "default",
-		OriginModelName: "kling-v1",
+		OriginModelName: "kling-v3",
 		Billing:         billing,
 		TaskRelayInfo: &relaycommon.TaskRelayInfo{
 			Action:        submitContext.GetString("task_action"),
@@ -229,7 +229,8 @@ func TestKlingNativeRouteSubmitPollSettleAndQuery(t *testing.T) {
 	queryRecorder := httptest.NewRecorder()
 	queryContext, _ := gin.CreateTestContext(queryRecorder)
 	queryContext.Request = httptest.NewRequest(http.MethodGet, "/kling/v1/videos/text2video/task_kling_public", nil)
-	queryContext.Params = gin.Params{{Key: "task_id", Value: "task_kling_public"}}
+	// The inner plugin router names wildcards by position.
+	queryContext.Params = gin.Params{{Key: "s4", Value: "task_kling_public"}}
 	queryContext.Set(pluginruntime.ContextKeyPinnedRoute, pluginruntime.PinnedRoute{
 		Generation: generation,
 		Plugin:     queryBinding.Plugin,
