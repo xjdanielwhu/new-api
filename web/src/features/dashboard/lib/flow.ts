@@ -103,6 +103,13 @@ const DEFAULT_FLOW_CHART_COLOR = '#1664FF'
 // Fallback when the caller does not pass the theme's text color.
 const DEFAULT_FLOW_LABEL_COLOR = '#475569'
 const DEFAULT_FLOW_ACTIVE_STROKE = 'rgba(15, 23, 42, 0.7)'
+const FLOW_TOOLTIP_HTML_ENTITIES: Record<string, string> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+}
 
 const FLOW_NODE_KINDS: readonly FlowNodeKind[] = [
   'user',
@@ -1083,6 +1090,13 @@ export function flowNodeFilterFromSankeyDatum(
   return undefined
 }
 
+function escapeFlowTooltipTitle(value: string): string {
+  return value.replaceAll(
+    /[&<>"']/g,
+    (character) => FLOW_TOOLTIP_HTML_ENTITIES[character]
+  )
+}
+
 function tooltipMetricLines(
   valueFormatter: (value: number) => string,
   labels: FlowSankeyLabels
@@ -1330,9 +1344,13 @@ export function buildFlowSankeySpec(
             if (source && target) {
               const sourceLabel = sankeyDatumValue(datum, 'sourceLabel')
               const targetLabel = sankeyDatumValue(datum, 'targetLabel')
-              return `${sourceLabel ?? source} -> ${targetLabel ?? target}`
+              return escapeFlowTooltipTitle(
+                `${sourceLabel ?? source} -> ${targetLabel ?? target}`
+              )
             }
-            return `${sankeyDatumValue(datum, 'name') ?? sankeyDatumValue(datum, 'rawLabel') ?? ''}`
+            return escapeFlowTooltipTitle(
+              `${sankeyDatumValue(datum, 'name') ?? sankeyDatumValue(datum, 'rawLabel') ?? ''}`
+            )
           },
         },
         content: tooltipMetricLines(valueFormatter, labels),
