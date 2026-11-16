@@ -141,8 +141,12 @@ func InitEnv() {
 	CriticalRateLimitDuration = int64(GetEnvOrDefault("CRITICAL_RATE_LIMIT_DURATION", 20*60))
 
 	RegistrationRateLimitEnable = GetEnvOrDefaultBool("REGISTRATION_RATE_LIMIT_ENABLE", true)
-	RegistrationRateLimitNum = GetEnvOrDefault("REGISTRATION_RATE_LIMIT", 5)
-	RegistrationRateLimitDuration = int64(GetEnvOrDefault("REGISTRATION_RATE_LIMIT_DURATION", 30*60))
+	RegistrationRateLimitNum = GetEnvOrDefault("REGISTRATION_RATE_LIMIT", 3)
+	RegistrationRateLimitDuration = int64(GetEnvOrDefault("REGISTRATION_RATE_LIMIT_DURATION", 60*60))
+
+	InvalidTokenRateLimitEnable = GetEnvOrDefaultBool("INVALID_TOKEN_RATE_LIMIT_ENABLE", true)
+	InvalidTokenRateLimitNum = max(1, GetEnvOrDefault("INVALID_TOKEN_RATE_LIMIT", 10))
+	InvalidTokenRateLimitDuration = max(1, int64(GetEnvOrDefault("INVALID_TOKEN_RATE_LIMIT_DURATION", 10*60)))
 
 	SearchRateLimitEnable = GetEnvOrDefaultBool("SEARCH_RATE_LIMIT_ENABLE", true)
 	SearchRateLimitNum = GetEnvOrDefault("SEARCH_RATE_LIMIT", 10)
@@ -197,6 +201,7 @@ func initConstantEnv() {
 	constant.StreamScannerMaxBufferMB = GetEnvOrDefault("STREAM_SCANNER_MAX_BUFFER_MB", 128)
 	// MaxRequestBodyMB 请求体最大大小（解压后），用于防止超大请求/zip bomb导致内存暴涨
 	constant.MaxRequestBodyMB = GetEnvOrDefault("MAX_REQUEST_BODY_MB", 128)
+	constant.PluginMemoryLimitMB = GetEnvOrDefault("PLUGIN_MEMORY_LIMIT_MB", 512)
 	constant.AnonymousRequestBodyLimitKB = GetEnvOrDefault("ANONYMOUS_REQUEST_BODY_LIMIT_KB", 512)
 	// ForceStreamOption 覆盖请求参数，强制返回usage信息
 	constant.ForceStreamOption = GetEnvOrDefaultBool("FORCE_STREAM_OPTION", true)

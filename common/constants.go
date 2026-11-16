@@ -256,8 +256,12 @@ var (
 	CriticalRateLimitDuration int64 = 20 * 60
 
 	RegistrationRateLimitEnable   bool
-	RegistrationRateLimitNum            = 5
-	RegistrationRateLimitDuration int64 = 30 * 60
+	RegistrationRateLimitNum            = 3
+	RegistrationRateLimitDuration int64 = 60 * 60
+
+	InvalidTokenRateLimitEnable   bool
+	InvalidTokenRateLimitNum            = 10
+	InvalidTokenRateLimitDuration int64 = 10 * 60
 
 	UploadRateLimitNum            = 10
 	UploadRateLimitDuration int64 = 60

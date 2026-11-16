@@ -132,6 +132,52 @@ func TestRedisRegistrationRateLimiterUsesDedicatedBucket(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/critical", remoteAddr).Code)
 }
 
+func TestRedisInvalidTokenFailuresBlockFollowingAuthentication(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	redisServer, _ := useRateLimitMiniRedis(t)
+
+	previousEnable := common.InvalidTokenRateLimitEnable
+	previousNum := common.InvalidTokenRateLimitNum
+	previousDuration := common.InvalidTokenRateLimitDuration
+	t.Cleanup(func() {
+		common.InvalidTokenRateLimitEnable = previousEnable
+		common.InvalidTokenRateLimitNum = previousNum
+		common.InvalidTokenRateLimitDuration = previousDuration
+	})
+	common.InvalidTokenRateLimitEnable = true
+	common.InvalidTokenRateLimitNum = 2
+	common.InvalidTokenRateLimitDuration = 45
+
+	newContext := func() (*gin.Context, *httptest.ResponseRecorder) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		c.Request.RemoteAddr = "192.0.2.90:12345"
+		return c, recorder
+	}
+
+	first, firstResponse := newContext()
+	recordInvalidTokenFailure(first)
+	assert.False(t, first.IsAborted())
+	assert.Empty(t, firstResponse.Body.String())
+
+	second, secondResponse := newContext()
+	recordInvalidTokenFailure(second)
+	assert.True(t, second.IsAborted())
+	assert.Equal(t, http.StatusTooManyRequests, secondResponse.Code)
+	assert.Equal(t, "45", secondResponse.Header().Get("Retry-After"))
+
+	third, thirdResponse := newContext()
+	assert.False(t, invalidTokenRateLimitAdmission(third))
+	assert.Equal(t, http.StatusTooManyRequests, thirdResponse.Code)
+
+	key := redisIPRateLimitKey("IT", "192.0.2.90")
+	count, err := redisServer.Get(key)
+	require.NoError(t, err)
+	assert.Equal(t, "2", count)
+	assert.Equal(t, 45*time.Second, redisServer.TTL(key))
+}
+
 func TestRedisEmailVerificationRateLimiterPreservesResponseAndTTL(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	redisServer, _ := useRateLimitMiniRedis(t)

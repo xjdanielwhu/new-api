@@ -165,6 +165,23 @@ func (l *InMemoryRateLimiter) Request(key string, maxRequestNum int, duration in
 	return allowed
 }
 
+// Reached reports whether key has exhausted its sliding window without
+// recording another request.
+func (l *InMemoryRateLimiter) Reached(key string, maxRequestNum int, duration int64) bool {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+
+	entry, ok := l.store[key]
+	if !ok {
+		return false
+	}
+	now := time.Now()
+	entry.lastActive = now
+	l.lru.MoveToFront(entry.element)
+	entry.requests.removeExpired(now.Unix(), duration)
+	return entry.requests.length >= maxRequestNum
+}
+
 // RateLimitReservation counts an active request towards admission until its
 // outcome is known. Failed requests release the slot without consuming quota.
 type RateLimitReservation struct {

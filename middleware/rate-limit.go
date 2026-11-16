@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/gin-contrib/static"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 )
 
 const redisRateLimitNamespace = "rateLimit:v2"
@@ -105,6 +108,35 @@ func redisFixedWindowTake(ctx context.Context, key string, maxRequestNum int, du
 	}
 
 	return allowedValue == 1, count, ttlSeconds, nil
+}
+
+func redisFixedWindowReached(ctx context.Context, key string, maxRequestNum int) (bool, int64, error) {
+	if common.RDB == nil {
+		return false, 0, errors.New("Redis client is not initialized")
+	}
+	countValue, err := common.RDB.Get(ctx, key).Result()
+	if errors.Is(err, redis.Nil) {
+		return false, 0, nil
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	count, err := strconv.ParseInt(countValue, 10, 64)
+	if err != nil {
+		return false, 0, err
+	}
+	if count < int64(maxRequestNum) {
+		return false, 0, nil
+	}
+	ttl, err := common.RDB.TTL(ctx, key).Result()
+	if err != nil {
+		return false, 0, err
+	}
+	retryAfter := int64(ttl / time.Second)
+	if retryAfter <= 0 {
+		retryAfter = 1
+	}
+	return true, retryAfter, nil
 }
 
 func redisRateLimiter(c *gin.Context, maxRequestNum int, duration int64, mark string) {
@@ -225,6 +257,87 @@ func RegistrationRateLimit() func(c *gin.Context) {
 			writeRateLimited(c, ttlSeconds)
 		}
 	}
+}
+
+// invalidTokenRateLimitAdmission blocks an IP only after repeated credential
+// failures. Relay and read-only token endpoints share the same failure bucket.
+func invalidTokenRateLimitAdmission(c *gin.Context) bool {
+	if !common.InvalidTokenRateLimitEnable {
+		return true
+	}
+	inMemoryRateLimiter.Init(common.RateLimitKeyExpirationDuration)
+	blocked, retryAfter, err := invalidTokenRateLimitReached(c)
+	if err != nil {
+		logger.LogError(c.Request.Context(), common.LogText("invalid token rate limit check failed: %v", err))
+		blocked, retryAfter = invalidTokenMemoryRateLimitReached(c)
+	}
+	if !blocked {
+		return true
+	}
+	writeInvalidTokenRateLimited(c, retryAfter)
+	return false
+}
+
+func recordInvalidTokenFailure(c *gin.Context) {
+	if !common.InvalidTokenRateLimitEnable {
+		return
+	}
+	inMemoryRateLimiter.Init(common.RateLimitKeyExpirationDuration)
+	if common.RedisEnabled {
+		allowed, count, ttlSeconds, err := redisFixedWindowTake(
+			c.Request.Context(),
+			redisIPRateLimitKey("IT", c.ClientIP()),
+			common.InvalidTokenRateLimitNum,
+			common.InvalidTokenRateLimitDuration,
+		)
+		if err == nil {
+			if !allowed || count >= int64(common.InvalidTokenRateLimitNum) {
+				writeInvalidTokenRateLimited(c, ttlSeconds)
+			}
+			return
+		}
+		logger.LogError(c.Request.Context(), common.LogText("invalid token Redis rate limit fallback: %v", err))
+	}
+	allowed := inMemoryRateLimiter.Request(
+		"IT"+c.ClientIP(),
+		common.InvalidTokenRateLimitNum,
+		common.InvalidTokenRateLimitDuration,
+	)
+	if !allowed || inMemoryRateLimiter.Reached(
+		"IT"+c.ClientIP(),
+		common.InvalidTokenRateLimitNum,
+		common.InvalidTokenRateLimitDuration,
+	) {
+		writeInvalidTokenRateLimited(c, common.InvalidTokenRateLimitDuration)
+	}
+}
+
+func invalidTokenRateLimitReached(c *gin.Context) (bool, int64, error) {
+	if common.RedisEnabled {
+		return redisFixedWindowReached(
+			c.Request.Context(),
+			redisIPRateLimitKey("IT", c.ClientIP()),
+			common.InvalidTokenRateLimitNum,
+		)
+	}
+	blocked, retryAfter := invalidTokenMemoryRateLimitReached(c)
+	return blocked, retryAfter, nil
+}
+
+func invalidTokenMemoryRateLimitReached(c *gin.Context) (bool, int64) {
+	blocked := inMemoryRateLimiter.Reached(
+		"IT"+c.ClientIP(),
+		common.InvalidTokenRateLimitNum,
+		common.InvalidTokenRateLimitDuration,
+	)
+	return blocked, common.InvalidTokenRateLimitDuration
+}
+
+func writeInvalidTokenRateLimited(c *gin.Context, retryAfter int64) {
+	if retryAfter > 0 {
+		c.Header("Retry-After", strconv.FormatInt(retryAfter, 10))
+	}
+	abortWithOpenAiMessage(c, http.StatusTooManyRequests, common.TranslateMessage(c, i18n.MsgTokenRateLimited))
 }
 
 func UserCriticalRateLimit(scope string) func(c *gin.Context) {

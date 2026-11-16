@@ -33,10 +33,11 @@ func setupDashboardAuthMiddlewareTest(t *testing.T) {
 	previousSecret := common.SessionSecret
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.AuditLog{}, &model.UserAccessToken{}, &model.Option{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.AuditLog{}, &model.UserAccessToken{}, &model.Token{}, &model.Option{}))
 	model.DB = db
 	model.LOG_DB = db
 	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	require.NoError(t, model.InitLogDB())
 	common.RedisEnabled = false
 	common.SessionSecret = "middleware-auth-test-secret"
 	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
@@ -112,6 +113,47 @@ func TestTokenAuthReadOnlyTranslatesErrors(t *testing.T) {
 		assert.Equal(t, http.StatusUnauthorized, recorder.Code, tc.acceptLanguage)
 		assert.JSONEq(t, `{"success":false,"message":"`+tc.want+`"}`, recorder.Body.String(), tc.acceptLanguage)
 	}
+}
+
+func TestInvalidTokenRateLimitCoversRelayAndReadOnlyAuthentication(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	gin.SetMode(gin.TestMode)
+
+	previousEnable := common.InvalidTokenRateLimitEnable
+	previousNum := common.InvalidTokenRateLimitNum
+	previousDuration := common.InvalidTokenRateLimitDuration
+	t.Cleanup(func() {
+		common.InvalidTokenRateLimitEnable = previousEnable
+		common.InvalidTokenRateLimitNum = previousNum
+		common.InvalidTokenRateLimitDuration = previousDuration
+	})
+	common.InvalidTokenRateLimitEnable = true
+	common.InvalidTokenRateLimitNum = 2
+	common.InvalidTokenRateLimitDuration = 60
+
+	router := gin.New()
+	require.NoError(t, router.SetTrustedProxies(nil))
+	ok := func(c *gin.Context) { c.Status(http.StatusNoContent) }
+	router.POST("/v1/chat/completions", TokenAuth(), ok)
+	router.GET("/api/usage/token", TokenAuthReadOnly(), ok)
+
+	request := func(method, path, ip, token string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, nil)
+		req.RemoteAddr = ip + ":12345"
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		router.ServeHTTP(recorder, req)
+		return recorder
+	}
+
+	assert.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/v1/chat/completions", "192.0.2.80", "sk-invalid-one").Code)
+	blocked := request(http.MethodGet, "/api/usage/token", "192.0.2.80", "sk-invalid-two")
+	assert.Equal(t, http.StatusTooManyRequests, blocked.Code)
+	assert.Equal(t, "60", blocked.Header().Get("Retry-After"))
+	assert.Equal(t, http.StatusTooManyRequests, request(http.MethodPost, "/v1/chat/completions", "192.0.2.80", "sk-invalid-three").Code)
+	assert.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/v1/chat/completions", "192.0.2.81", "sk-invalid-four").Code)
 }
 
 func TestUserAuthAllowsOpaqueDottedPAT(t *testing.T) {
