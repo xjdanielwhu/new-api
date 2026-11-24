@@ -108,6 +108,16 @@ export function egress(ctx, req) {
   return {action: "continue"};
 }`
 
+const outboundImagePlugin = `export const meta = {apiVersion: 1, key: "rp-outbound-image", name: "Outbound image", version: "1.0.0", author: {name: "Test"}};
+export function outbound() {
+  return {action: "continue", effects: [{type: "json.patch", ops: [{op: "replace", path: "/input", value: [
+    {type: "message", role: "user", content: [
+      {type: "input_text", text: "describe"},
+      {type: "input_image", image_url: "data:image/png;base64,AAAA"}
+    ]}
+  ]}]}]};
+}`
+
 func TestPrepareResponsesRequestEgressReadsTheFinalizedBody(t *testing.T) {
 	settings := model_setting.GetGlobalSettings()
 	previous := settings.PassThroughRequestEnabled
@@ -142,4 +152,44 @@ func TestPrepareResponsesRequestEgressReadsTheFinalizedBody(t *testing.T) {
 	}
 	require.NotNil(t, apiErr, "egress must read the reasoning item the finalizer added")
 	assert.Equal(t, types.ErrorCodeRequestRejected, apiErr.GetErrorCode())
+}
+
+func TestPrepareResponsesRequestStripsImagesAddedByOutboundPlugin(t *testing.T) {
+	settings := model_setting.GetGlobalSettings()
+	previous := settings.PassThroughRequestEnabled
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = previous })
+	settings.PassThroughRequestEnabled = false
+	require.NoError(t, i18n.Init())
+	plugin, err := jsplugin.DefaultRegistry.Register(outboundImagePlugin, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key) })
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: `[{"id":"oi","name":"Outbound image","plugin":"rp-outbound-image","enabled":true,"global":true}]`}))
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
+	})
+
+	raw := `{"model":"glm-5.3","input":"hello"}`
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
+	c.Request.Header.Set("Content-Type", "application/json")
+	t.Cleanup(func() { common.CleanupBodyStorage(c) })
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, "glm-5.3")
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeZhipu_v4)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://api.z.ai")
+	common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{})
+	_, _, apiErr := requestplugin.Ingress(c, types.RelayFormatOpenAIResponses)
+	require.Nil(t, apiErr)
+	var req dto.OpenAIResponsesRequest
+	require.NoError(t, common.Unmarshal([]byte(raw), &req))
+	info := relaycommon.GenRelayInfoResponses(c, &req)
+	_, body, closer, apiErr := PrepareResponsesRequest(c, info, &req)
+	require.Nil(t, apiErr)
+	t.Cleanup(func() { require.NoError(t, closer.Close()) })
+	wire, err := io.ReadAll(body)
+	require.NoError(t, err)
+
+	assert.Equal(t, "1", c.Writer.Header().Get("X-Images-Removed"))
+	assert.NotContains(t, string(wire), "input_image")
+	assert.NotContains(t, string(wire), "data:image/png;base64,AAAA")
+	assert.Equal(t, responsesImageRemovedPlaceholder, gjson.GetBytes(wire, "input.0.content.1.text").String())
 }

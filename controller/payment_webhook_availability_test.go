@@ -331,26 +331,34 @@ func TestEpayCallbacksVerifyBeforeSettlement(t *testing.T) {
 	// This must fail because of parameter ambiguity, not a mismatched signature.
 	ambiguousSign := epay.MD5String("money=1.00&name=item&out_trade_no=other&out_trade_no=order&pid=epay_id&trade_status=TRADE_SUCCESS&type=alipay", "test-key")
 	pendingSign := epay.MD5String("money=1.00&name=item%26other&out_trade_no=order&pid=epay_id&trade_status=WAIT_BUYER_PAY&type=alipay", "test-key")
+	wrongPIDSign := epay.MD5String("money=1.00&name=item&out_trade_no=order&pid=other&trade_status=WAIT_BUYER_PAY&type=alipay", "test-key")
+	missingPIDSign := epay.MD5String("money=1.00&name=item&out_trade_no=order&trade_status=WAIT_BUYER_PAY&type=alipay", "test-key")
 	rows := []struct {
 		name         string
 		productName  string
 		tradeNo      string
 		status       string
+		pid          string
 		sign         string
 		validPending bool
 	}{
-		{"separator in product name", "item&out_trade_no=other", "order", epay.StatusTradeSuccess, ambiguousSign, false},
-		{"separator in order number", "item", "other&out_trade_no=order", epay.StatusTradeSuccess, ambiguousSign, false},
-		{"invalid signature", "item", "order", epay.StatusTradeSuccess, "invalid", false},
-		{"missing signature", "item", "order", epay.StatusTradeSuccess, "", false},
-		{"valid pending with literal percent escape", "item%26other", "order", "WAIT_BUYER_PAY", pendingSign, true},
+		{"separator in product name", "item&out_trade_no=other", "order", epay.StatusTradeSuccess, "epay_id", ambiguousSign, false},
+		{"separator in order number", "item", "other&out_trade_no=order", epay.StatusTradeSuccess, "epay_id", ambiguousSign, false},
+		{"invalid signature", "item", "order", epay.StatusTradeSuccess, "epay_id", "invalid", false},
+		{"missing signature", "item", "order", epay.StatusTradeSuccess, "epay_id", "", false},
+		{"wrong pid remains accepted in MD5 mode", "item", "order", "WAIT_BUYER_PAY", "other", wrongPIDSign, true},
+		{"missing pid remains accepted in MD5 mode", "item", "order", "WAIT_BUYER_PAY", "", missingPIDSign, true},
+		{"valid pending with literal percent escape", "item%26other", "order", "WAIT_BUYER_PAY", "epay_id", pendingSign, true},
 	}
 	cases := make([]epayCallbackCase, 0, len(rows))
 	for _, row := range rows {
 		params := map[string]string{
-			"pid": "epay_id", "type": "alipay", "money": "1.00",
+			"type": "alipay", "money": "1.00",
 			"name": row.productName, "out_trade_no": row.tradeNo,
 			"trade_status": row.status, "sign_type": "MD5",
+		}
+		if row.pid != "" {
+			params["pid"] = row.pid
 		}
 		if row.sign != "" {
 			params["sign"] = row.sign
@@ -407,6 +415,20 @@ func TestEpayRSAModeSignsOrdersAndVerifiesCallbacks(t *testing.T) {
 	require.NoError(t, err)
 	tampered := maps.Clone(paid)
 	tampered["money"] = "100.00"
+	wrongPIDPlatform, err := epay.NewClient(&epay.Config{
+		PartnerID: "other", SignType: epay.SignTypeRSA,
+		MerchantPrivateKey: platformPrivateKey, PlatformPublicKey: merchantPublicKey,
+	}, "https://pay.example.com")
+	require.NoError(t, err)
+	wrongPID, err := wrongPIDPlatform.SignParams(paidFields)
+	require.NoError(t, err)
+	missingPIDPlatform, err := epay.NewClient(&epay.Config{
+		SignType: epay.SignTypeRSA, MerchantPrivateKey: platformPrivateKey, PlatformPublicKey: merchantPublicKey,
+	}, "https://pay.example.com")
+	require.NoError(t, err)
+	missingPID, err := missingPIDPlatform.SignParams(paidFields)
+	require.NoError(t, err)
+	delete(missingPID, "pid")
 	merchantSigned, err := client.SignParams(paidFields)
 	require.NoError(t, err)
 	md5Client, err := epay.NewClient(&epay.Config{PartnerID: "epay_id", Key: "test-key"}, "https://pay.example.com")
@@ -419,6 +441,8 @@ func TestEpayRSAModeSignsOrdersAndVerifiesCallbacks(t *testing.T) {
 	assertEpayCallbacksVerifyBeforeSettlement(t, []epayCallbackCase{
 		{name: "valid pending signed by platform", params: pending, validPending: true},
 		{name: "tampered amount", params: tampered},
+		{name: "platform-signed callback with wrong pid", params: wrongPID},
+		{name: "platform-signed callback with missing pid", params: missingPID},
 		{name: "signed with merchant key", params: merchantSigned},
 		{name: "MD5 signature in RSA mode", params: md5Signed},
 		{name: "missing signature", params: unsigned},
