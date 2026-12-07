@@ -181,6 +181,9 @@ export function RatioSettingsCard({
   const savePricing = useSaveModelPricing()
   const [pricingBaseline, setPricingBaseline] =
     useState<ModelPricingConfig | null>(null)
+  const handlePricingSynced = useCallback((pricing: ModelPricingConfig) => {
+    setPricingBaseline(pricing)
+  }, [])
   useEffect(() => {
     if (!pricingBaseline && pricingQuery.data) {
       setPricingBaseline(pricingQuery.data)
@@ -522,7 +525,7 @@ export function RatioSettingsCard({
     if (tab === 'tool-prices') {
       return <ToolPriceSettings defaultValue={toolPricesDefault} />
     }
-    return <UpstreamRatioSync />
+    return <UpstreamRatioSync onPricingSynced={handlePricingSynced} />
   }
 
   const renderTabSwitcher = () => (

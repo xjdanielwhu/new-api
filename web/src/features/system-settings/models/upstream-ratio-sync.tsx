@@ -94,7 +94,11 @@ type SyncPreview = {
   exchangeRateSummary?: string
 }
 
-export function UpstreamRatioSync() {
+type UpstreamRatioSyncProps = {
+  onPricingSynced?: (pricing: ModelPricingConfig) => void
+}
+
+export function UpstreamRatioSync(props: UpstreamRatioSyncProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const currencyConfig = useSystemConfigStore((state) => state.config.currency)
@@ -246,7 +250,9 @@ export function UpstreamRatioSync() {
       toast.success(t('Prices synced successfully'))
       await invalidateModelPricing(queryClient)
       try {
-        setPricingBaseline(await getModelPricing())
+        const refreshed = await getModelPricing()
+        setPricingBaseline(refreshed)
+        props.onPricingSynced?.(refreshed)
       } catch (error) {
         handleServerError(error, t('Reload pricing'))
       }

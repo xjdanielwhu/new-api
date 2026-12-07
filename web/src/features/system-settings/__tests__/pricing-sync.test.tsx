@@ -30,17 +30,22 @@ import i18next from 'i18next'
 import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import type { ModelPricingConfig } from '@/features/model-pricing/api'
 import {
   pricingOptions,
   applyPriceSyncSelections,
   pricingValuesByModel,
 } from '@/features/model-pricing/pricing'
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 import {
   DEFAULT_CURRENCY_CONFIG,
   useSystemConfigStore,
 } from '@/stores/system-config-store'
 
+import { SettingsPageProvider } from '../components/settings-page-context'
+import { RatioSettingsCard } from '../models/ratio-settings-card'
 import { adjustSyncPrice } from '../models/upstream-price-adjustment'
 import { SyncPriceCell } from '../models/upstream-price-cells'
 import { UpstreamRatioSync } from '../models/upstream-ratio-sync'
@@ -112,6 +117,7 @@ function TableFixture(props: { prices: PricingSyncModels }) {
 }
 afterEach(() => {
   cleanup()
+  useAuthStore.getState().auth.reset()
   useSystemConfigStore
     .getState()
     .setConfig({ currency: DEFAULT_CURRENCY_CONFIG })
@@ -1251,15 +1257,13 @@ it('disables both batch shortcuts when the configured exchange rate becomes inva
     })
   )
   await act(async () =>
-    useSystemConfigStore
-      .getState()
-      .setConfig({
-        currency: {
-          ...DEFAULT_CURRENCY_CONFIG,
-          quotaDisplayType: 'CNY',
-          usdExchangeRate: 0,
-        },
-      })
+    useSystemConfigStore.getState().setConfig({
+      currency: {
+        ...DEFAULT_CURRENCY_CONFIG,
+        quotaDisplayType: 'CNY',
+        usdExchangeRate: 0,
+      },
+    })
   )
   expect(
     screen.getByRole('button', { name: /Multiply by exchange rate/ })
@@ -1267,4 +1271,153 @@ it('disables both batch shortcuts when the configured exchange rate becomes inva
   expect(
     screen.getByRole('button', { name: /Divide by exchange rate/ })
   ).toBeDisabled()
+})
+
+it('refreshes the model pricing editor after an upstream sync', async () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+  let pricingConfig: ModelPricingConfig = {
+    entries: [],
+    empty_version: 'empty',
+    options: pricingOptions({}),
+  }
+  const syncedPricing = {
+    configured: {
+      ModelPrice: 0.2,
+      'billing_setting.billing_mode': 'ratio',
+    },
+    effective: {
+      ModelPrice: 0.2,
+      'billing_setting.billing_mode': 'ratio',
+    },
+    model_name: 'gpt-6-luna',
+    version: 'v1',
+  }
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/ratio_sync/channels') {
+      return {
+        data: {
+          success: true,
+          data: [
+            {
+              id: 7,
+              name: 'Upstream',
+              base_url: 'https://example.test',
+              type: 1,
+              status: 1,
+            },
+          ],
+        },
+      }
+    }
+    if (url === '/api/option/model_pricing') {
+      return { data: { success: true, data: pricingConfig } }
+    }
+    if (url === '/api/option/model_pricing/issues') {
+      return { data: { success: true, data: [] } }
+    }
+    return { data: { success: true, data: [], vendors: [] } }
+  })
+  vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        prices: {
+          'gpt-6-luna': {
+            current: {},
+            upstreams: { 'Upstream(7)': { model_price: 0.2 } },
+          },
+        },
+        differences: {},
+        test_results: [{ name: 'Upstream(7)', status: 'success' }],
+      },
+    },
+  })
+  const patch = vi.spyOn(api, 'patch').mockImplementation(async () => {
+    pricingConfig = {
+      entries: [syncedPricing],
+      empty_version: 'empty',
+      options: pricingOptions({
+        ModelPrice: '{"gpt-6-luna":0.2}',
+        'billing_setting.billing_mode': '{"gpt-6-luna":"ratio"}',
+      }),
+    }
+    return { data: { success: true } }
+  })
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  })
+  function CardFixture() {
+    const [actions, setActions] = useState<HTMLDivElement | null>(null)
+    const [titleStatus, setTitleStatus] = useState<HTMLSpanElement | null>(null)
+    return (
+      <SettingsPageProvider
+        actionsContainer={actions}
+        titleStatusContainer={titleStatus}
+      >
+        <header>
+          <span ref={setTitleStatus} />
+          <div ref={setActions} />
+        </header>
+        <RatioSettingsCard
+          modelDefaults={{
+            ModelPrice: '{}',
+            ModelRatio: '{}',
+            CacheRatio: '{}',
+            CreateCacheRatio: '{}',
+            CompletionRatio: '{}',
+            ImageRatio: '{}',
+            AudioRatio: '{}',
+            AudioCompletionRatio: '{}',
+            ExposeRatioEnabled: false,
+            BillingMode: '{}',
+            BillingExpr: '{}',
+            PluginBillingExpr: '{}',
+          }}
+          groupDefaults={{
+            GroupRatio: '{}',
+            TopupGroupRatio: '{}',
+            UserUsableGroups: '{}',
+            GroupGroupRatio: '{}',
+            AutoGroups: '[]',
+            MaxTokenAutoGroups: 1,
+            DefaultUseAutoGroup: false,
+            GroupSpecialUsableGroup: '{}',
+          }}
+          toolPricesDefault='{}'
+          visibleTabs={['models', 'upstream-sync']}
+        />
+      </SettingsPageProvider>
+    )
+  }
+  render(
+    <QueryClientProvider client={queryClient}>
+      <CardFixture />
+    </QueryClientProvider>
+  )
+  const user = userEvent.setup()
+  await user.click(screen.getByRole('tab', { name: 'Upstream price sync' }))
+  await user.click(screen.getByRole('button', { name: 'Select price sources' }))
+  await user.click(
+    await screen.findByRole('checkbox', { name: 'Select Upstream' })
+  )
+  await user.click(screen.getByRole('button', { name: 'Confirm Selection' }))
+  await user.click(
+    await screen.findByRole('checkbox', {
+      name: 'Select price for gpt-6-luna from Upstream(7)',
+    })
+  )
+  await user.click(screen.getByRole('button', { name: 'Apply Sync' }))
+  await user.click(
+    within(screen.getByRole('alertdialog')).getByRole('button', {
+      name: 'Confirm Changes',
+    })
+  )
+  await waitFor(() => expect(patch).toHaveBeenCalledOnce())
+  await user.click(screen.getByRole('tab', { name: 'Model prices' }))
+  expect(await screen.findByRole('row', { name: /gpt-6-luna/ })).toBeVisible()
 })
