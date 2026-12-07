@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -15,8 +16,13 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 func setupSubscriptionSettleTables(t *testing.T) {
@@ -117,6 +123,82 @@ func TestSettleUserSubscriptionDelta(t *testing.T) {
 			assert.Zero(t, applied)
 		}
 	})
+}
+
+func TestSettleUserSubscriptionDeltaDatabaseMatrix(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		dsnEnv    string
+		dialector func(string) gorm.Dialector
+	}{
+		{
+			name:      "sqlite",
+			dialector: func(string) gorm.Dialector { return sqlite.Open(":memory:") },
+		},
+		{
+			name:      "mysql",
+			dsnEnv:    "TEST_MYSQL_DSN",
+			dialector: mysql.Open,
+		},
+		{
+			name:   "postgres",
+			dsnEnv: "TEST_POSTGRES_DSN",
+			dialector: func(dsn string) gorm.Dialector {
+				return postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dsn string
+			if tc.dsnEnv != "" {
+				dsn = os.Getenv(tc.dsnEnv)
+				if dsn == "" {
+					t.Skip(tc.dsnEnv + " is not configured")
+				}
+			}
+			prefix := fmt.Sprintf("subscription_settle_%d_", time.Now().UnixNano())
+			db, err := gorm.Open(tc.dialector(dsn), &gorm.Config{
+				NamingStrategy:                           schema.NamingStrategy{TablePrefix: prefix},
+				DisableForeignKeyConstraintWhenMigrating: true,
+			})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			if tc.name == "sqlite" {
+				sqlDB.SetMaxOpenConns(1)
+			}
+			t.Cleanup(func() {
+				require.NoError(t, db.Migrator().DropTable(&model.UserSubscription{}))
+				require.NoError(t, sqlDB.Close())
+			})
+			require.NoError(t, db.AutoMigrate(&model.UserSubscription{}))
+
+			previousDB := model.DB
+			model.DB = db
+			t.Cleanup(func() { model.DB = previousDB })
+
+			sub := model.UserSubscription{
+				UserId:      910,
+				PlanId:      910,
+				AmountTotal: 100,
+				AmountUsed:  90,
+				Status:      "active",
+			}
+			require.NoError(t, db.Create(&sub).Error)
+
+			applied, err := model.SettleUserSubscriptionDelta(sub.Id, 20)
+			require.NoError(t, err)
+			assert.Equal(t, int64(10), applied)
+
+			applied, err = model.SettleUserSubscriptionDelta(sub.Id, -200)
+			require.NoError(t, err)
+			assert.Equal(t, int64(-100), applied)
+
+			var stored model.UserSubscription
+			require.NoError(t, db.First(&stored, sub.Id).Error)
+			assert.Zero(t, stored.AmountUsed)
+		})
+	}
 }
 
 func TestBillingSessionSubscriptionSettleOverrunSwitchesPlanAndRejects(t *testing.T) {
