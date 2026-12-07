@@ -121,7 +121,8 @@ func taskIsSubscription(task *model.Task) bool {
 // 返回钱包余额不足时未能收取、需要写入审计日志的冲销额度。
 func taskAdjustFunding(task *model.Task, delta int) (int, error) {
 	if taskIsSubscription(task) {
-		return 0, model.PostConsumeUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
+		_, err := model.SettleUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
+		return 0, err
 	}
 	if delta > 0 {
 		wallet := &WalletFunding{userId: task.UserId}
