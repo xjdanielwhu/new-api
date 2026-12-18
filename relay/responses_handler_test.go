@@ -1,13 +1,62 @@
 package relay
 
 import (
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	appconstant "github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type responsesRetryCaptureAdaptor struct {
+	channel.Adaptor
+	bodies [][]byte
+}
+
+func (a *responsesRetryCaptureAdaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
+	body, err := io.ReadAll(requestBody)
+	if err != nil {
+		return nil, err
+	}
+	a.bodies = append(a.bodies, append([]byte(nil), body...))
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(`{}`)),
+	}, nil
+}
+
+func responsesMessageText(item any) string {
+	m, ok := item.(map[string]any)
+	if !ok {
+		return ""
+	}
+	switch content := m["content"].(type) {
+	case string:
+		return content
+	case []any:
+		for _, part := range content {
+			pm, ok := part.(map[string]any)
+			if !ok {
+				continue
+			}
+			if text, ok := pm["text"].(string); ok {
+				return text
+			}
+		}
+	}
+	return ""
+}
 
 func TestFlattenResponsesContentArraysForRetry_NoChange(t *testing.T) {
 	raw := []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":"你好"}]}`)
@@ -418,6 +467,187 @@ func TestStripResponsesPreviousResponseIDForRetry(t *testing.T) {
 	if _, changed := stripResponsesPreviousResponseIDForRetry(emptyPrev); changed {
 		t.Fatal("expected no change with empty previous_response_id")
 	}
+}
+
+func TestParseResponsesContextOverflowTokens(t *testing.T) {
+	tests := []struct {
+		name      string
+		msg       string
+		wantMax   int
+		wantAsked int
+	}{
+		{
+			name:      "deepseek requested",
+			msg:       "This model's maximum context length is 1048576 tokens. However, you requested 1099963 tokens (1099962 in the messages, 1 in the completion).",
+			wantMax:   1048576,
+			wantAsked: 1099963,
+		},
+		{
+			name:      "openai resulted in",
+			msg:       "This model's maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens.",
+			wantMax:   128000,
+			wantAsked: 130000,
+		},
+		{
+			name:      "kimi requested colon",
+			msg:       "Invalid request: Your request exceeded model token limit: 262144 (requested: 1055340)",
+			wantMax:   262144,
+			wantAsked: 1055340,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			maxTokens, ok := parseResponsesContextOverflowMaxTokens(tc.msg)
+			require.True(t, ok)
+			assert.Equal(t, tc.wantMax, maxTokens)
+			assert.Equal(t, tc.wantAsked, parseResponsesContextOverflowReportedTokens(tc.msg))
+		})
+	}
+}
+
+func TestTruncateResponsesInputForContextRetry_DropsOldestTurnAndKeepsLatestToolPair(t *testing.T) {
+	const model = "deepseek-v4-flash-vision-exp"
+	body, err := common.Marshal(map[string]any{
+		"model":        model,
+		"instructions": "Keep these system instructions",
+		"input": []any{
+			map[string]any{"type": "message", "role": "developer", "content": "Developer rules"},
+			map[string]any{"type": "message", "role": "user", "content": []any{
+				map[string]any{"type": "input_text", "text": strings.Repeat("旧会话内容 ", 5000)},
+			}},
+			map[string]any{"type": "message", "role": "assistant", "content": []any{
+				map[string]any{"type": "output_text", "text": "旧回复"},
+			}},
+			map[string]any{"type": "message", "role": "user", "content": []any{
+				map[string]any{"type": "input_text", "text": "继续处理最新任务"},
+			}},
+			map[string]any{"type": "function_call", "call_id": "call_latest", "name": "exec_command", "arguments": `{"cmd":"pwd"}`},
+			map[string]any{"type": "function_call_output", "call_id": "call_latest", "output": "最新工具结果"},
+		},
+	})
+	require.NoError(t, err)
+
+	out, before, after, changed := truncateResponsesInputForContextRetry(body, 2000, 6000, model)
+	require.True(t, changed)
+	assert.Less(t, after, before)
+
+	var req map[string]any
+	require.NoError(t, common.Unmarshal(out, &req))
+	assert.Equal(t, "Keep these system instructions", req["instructions"])
+	assert.NotContains(t, string(out), "旧会话内容")
+
+	input := req["input"].([]any)
+	require.GreaterOrEqual(t, len(input), 4)
+	require.Equal(t, "developer", responsesItemRole(input[0]))
+	require.Equal(t, "继续处理最新任务", responsesMessageText(input[1]))
+	assert.Equal(t, "call_latest", responsesItemCallID(input[2]))
+	assert.Equal(t, "call_latest", responsesItemCallID(input[3]))
+}
+
+func TestTruncateResponsesInputForContextRetry_ElidesOversizedLatestToolOutput(t *testing.T) {
+	const model = "deepseek-v4-flash-vision-exp"
+	output := strings.Repeat("huge-tool-output-", 10000)
+	body, err := common.Marshal(map[string]any{
+		"model": model,
+		"input": []any{
+			map[string]any{"type": "message", "role": "user", "content": []any{
+				map[string]any{"type": "input_text", "text": "分析这个输出"},
+			}},
+			map[string]any{"type": "function_call", "call_id": "call_huge", "name": "exec_command", "arguments": `{"cmd":"cat huge.log"}`},
+			map[string]any{"type": "function_call_output", "call_id": "call_huge", "output": output},
+		},
+	})
+	require.NoError(t, err)
+
+	out, before, after, changed := truncateResponsesInputForContextRetry(body, 2000, 200000, model)
+	require.True(t, changed)
+	assert.Less(t, after, before)
+
+	var req map[string]any
+	require.NoError(t, common.Unmarshal(out, &req))
+	input := req["input"].([]any)
+	require.Len(t, input, 3)
+	assert.Equal(t, "call_huge", responsesItemCallID(input[1]))
+	assert.Equal(t, "call_huge", responsesItemCallID(input[2]))
+	outputItem, ok := input[2].(map[string]any)
+	require.True(t, ok)
+	truncated, ok := outputItem["output"].(string)
+	require.True(t, ok)
+	assert.Contains(t, truncated, responsesContextTextElisionMarker)
+	assert.Less(t, len([]rune(truncated)), 1000)
+}
+
+func TestTruncateResponsesInputForContextRetry_KeepsOnlyLatestImage(t *testing.T) {
+	const model = "deepseek-v4-flash-vision-exp"
+	body, err := common.Marshal(map[string]any{
+		"model": model,
+		"input": []any{
+			map[string]any{"type": "message", "role": "user", "content": []any{
+				map[string]any{"type": "input_text", "text": "比较这些图片"},
+				map[string]any{"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+				map[string]any{"type": "input_image", "image_url": "data:image/png;base64,BBBB"},
+			}},
+		},
+	})
+	require.NoError(t, err)
+
+	out, before, after, changed := truncateResponsesInputForContextRetry(body, 4000, 12000, model)
+	require.True(t, changed)
+	assert.Less(t, after, before)
+
+	var req map[string]any
+	require.NoError(t, common.Unmarshal(out, &req))
+	input := req["input"].([]any)
+	content := input[0].(map[string]any)["content"].([]any)
+	removedPart, ok := content[1].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "input_text", removedPart["type"])
+	assert.Equal(t, responsesContextImageOmittedText, removedPart["text"])
+	keptPart, ok := content[2].(map[string]any)
+	require.True(t, ok)
+	assert.True(t, responsesIsImagePart(keptPart))
+}
+
+func TestTryResponsesContextOverflowRecovery_RetriesTruncatedResponsesInput(t *testing.T) {
+	const model = "deepseek-v4-flash-vision-exp"
+	body, err := common.Marshal(map[string]any{
+		"model": model,
+		"input": []any{
+			map[string]any{"type": "message", "role": "developer", "content": "Developer rules"},
+			map[string]any{"type": "message", "role": "user", "content": strings.Repeat("旧内容 ", 5000)},
+			map[string]any{"type": "message", "role": "user", "content": "最新问题"},
+		},
+	})
+	require.NoError(t, err)
+
+	previousRecovery := appconstant.ContextOverflowAutoRecovery
+	appconstant.ContextOverflowAutoRecovery = true
+	t.Cleanup(func() { appconstant.ContextOverflowAutoRecovery = previousRecovery })
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", http.NoBody)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: model,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: model,
+		},
+	}
+	adaptor := &responsesRetryCaptureAdaptor{}
+	apiErr := relaytypes.NewErrorWithStatusCode(
+		errors.New("This model's maximum context length is 2000 tokens. However, you requested 6000 tokens."),
+		relaytypes.ErrorCodeBadResponseStatusCode,
+		http.StatusBadRequest,
+	)
+
+	resp, retryErr := tryResponsesContextOverflowRecovery(c, info, adaptor, body, apiErr)
+	require.Nil(t, retryErr)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Len(t, adaptor.bodies, 1)
+	assert.NotEqual(t, string(body), string(adaptor.bodies[0]))
+	assert.NotEmpty(t, recorder.Header().Get("X-Context-Truncated"))
 }
 
 func TestIsResponsesContextLengthExceededError(t *testing.T) {

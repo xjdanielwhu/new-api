@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/tokenkit"
 	"github.com/gin-gonic/gin"
 )
 
@@ -73,6 +76,12 @@ var responsesContextOverflowPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)model token limit: (\d+)`),
 }
 
+var responsesContextRequestedPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)requested (\d+) tokens`),
+	regexp.MustCompile(`(?i)resulted in (\d+) tokens`),
+	regexp.MustCompile(`(?i)requested:\s*(\d+)`),
+}
+
 var responsesImageUnsupportedPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)not support.{0,40}(?:image|vision)`),
 	regexp.MustCompile(`(?i)(?:image|vision).{0,40}(?:not support|unsupported)`),
@@ -96,6 +105,20 @@ func parseResponsesContextOverflowMaxTokens(msg string) (int, bool) {
 		return maxTokens, true
 	}
 	return 0, false
+}
+
+func parseResponsesContextOverflowReportedTokens(msg string) int {
+	for _, pattern := range responsesContextRequestedPatterns {
+		m := pattern.FindStringSubmatch(msg)
+		if m == nil {
+			continue
+		}
+		tokens, err := strconv.Atoi(m[1])
+		if err == nil && tokens > 0 {
+			return tokens
+		}
+	}
+	return 0
 }
 
 func isResponsesImageUnsupportedError(msg string) bool {
@@ -258,58 +281,453 @@ func stripResponsesImagesForUnsupportedRetry(body []byte) ([]byte, int, bool) {
 	return out, removed, true
 }
 
-func truncateResponsesMessageString(input []any, maxTokens int, model string) bool {
-	if len(input) == 0 || maxTokens <= 0 {
+const (
+	responsesContextTruncateTargetRatio  = 0.7
+	responsesContextImageTokenEstimate   = 2000
+	responsesContextTextRuneCap          = 60000
+	responsesContextTextElisionMarker    = "\n...[响应上下文已截断]...\n"
+	responsesContextImageOmittedText     = "[历史图片已因上下文限制省略]"
+	responsesContextOverflowRecoveredKey = "responses_context_overflow_recovered"
+)
+
+func responsesFixedRequestTokens(reqMap map[string]any, model string) int {
+	fixed := make(map[string]any, len(reqMap))
+	maps.Copy(fixed, reqMap)
+	delete(fixed, "input")
+	raw, err := common.Marshal(fixed)
+	if err != nil {
+		return 0
+	}
+	return tokenkit.Count(model, string(raw))
+}
+
+func collectResponsesTextTokens(value any, text *strings.Builder, images *int, opaqueBytes *int) {
+	switch v := value.(type) {
+	case string:
+		if strings.HasPrefix(v, "data:image/") {
+			*images++
+			return
+		}
+		text.WriteString(v)
+		text.WriteByte('\n')
+	case []any:
+		for _, entry := range v {
+			collectResponsesTextTokens(entry, text, images, opaqueBytes)
+		}
+	case map[string]any:
+		itemType, _ := v["type"].(string)
+		if itemType == "input_image" || itemType == "image_url" || itemType == "image" {
+			*images++
+			return
+		}
+		for _, key := range slices.Sorted(maps.Keys(v)) {
+			child := v[key]
+			switch key {
+			case "image_url":
+				if s, ok := child.(string); ok && s != "" {
+					*images++
+				} else if _, ok := child.(map[string]any); ok {
+					*images++
+				}
+			case "data", "file_data":
+				if s, ok := child.(string); ok {
+					*opaqueBytes += len(s)
+				}
+			case "url":
+				continue
+			case "encrypted_content":
+				if s, ok := child.(string); ok {
+					*opaqueBytes += len(s)
+				}
+			default:
+				text.WriteString(key)
+				text.WriteByte(':')
+				collectResponsesTextTokens(child, text, images, opaqueBytes)
+			}
+		}
+	}
+}
+
+func responsesItemTokenEstimate(model string, item any) int {
+	var text strings.Builder
+	images := 0
+	opaqueBytes := 0
+	collectResponsesTextTokens(item, &text, &images, &opaqueBytes)
+	return tokenkit.Count(model, text.String()) + opaqueBytes/4 + images*responsesContextImageTokenEstimate + 4
+}
+
+func responsesInputTokenEstimate(model string, input []any) int {
+	total := 0
+	for _, item := range input {
+		total += responsesItemTokenEstimate(model, item)
+	}
+	return total
+}
+
+func responsesItemRole(item any) string {
+	m, ok := item.(map[string]any)
+	if !ok {
+		return ""
+	}
+	role, _ := m["role"].(string)
+	return role
+}
+
+func responsesItemCallID(item any) string {
+	m, ok := item.(map[string]any)
+	if !ok {
+		return ""
+	}
+	callID, _ := m["call_id"].(string)
+	return callID
+}
+
+func responsesItemIsUserMessage(item any) bool {
+	m, ok := item.(map[string]any)
+	if !ok {
 		return false
 	}
-	targetChars := maxTokens * 3
-	changed := false
-	for i := 0; i < len(input)-1; i++ {
-		item, ok := input[i].(map[string]any)
+	itemType, _ := m["type"].(string)
+	return itemType == "message" && responsesItemRole(item) == "user"
+}
+
+func responsesPinnedInputCount(input []any) int {
+	pinned := 0
+	for _, item := range input {
+		m, ok := item.(map[string]any)
+		if !ok {
+			break
+		}
+		itemType, _ := m["type"].(string)
+		role := responsesItemRole(item)
+		if itemType != "message" || (role != "system" && role != "developer") {
+			break
+		}
+		pinned++
+	}
+	return pinned
+}
+
+func stripResponsesImagesExceptLast(items []any) (int, bool) {
+	total := 0
+	for _, item := range items {
+		m, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
-		if item["type"] != "message" {
+		for _, field := range []string{"content", "output"} {
+			parts, ok := m[field].([]any)
+			if !ok {
+				continue
+			}
+			for _, part := range parts {
+				if pm, ok := part.(map[string]any); ok && responsesIsImagePart(pm) {
+					total++
+				}
+			}
+		}
+	}
+	remaining := total
+	removed := 0
+	changed := false
+	for _, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok {
 			continue
 		}
-		content, ok := item["content"].(string)
-		if !ok || len(content) <= targetChars || targetChars <= 64 {
-			continue
+		for _, field := range []string{"content", "output"} {
+			parts, ok := m[field].([]any)
+			if !ok {
+				continue
+			}
+			for i, part := range parts {
+				pm, ok := part.(map[string]any)
+				if !ok || !responsesIsImagePart(pm) {
+					continue
+				}
+				if remaining > 1 {
+					parts[i] = map[string]any{"type": "input_text", "text": responsesContextImageOmittedText}
+					removed++
+					changed = true
+				}
+				remaining--
+			}
 		}
-		keep := targetChars / 2
-		item["content"] = content[:keep] + "\n...[历史内容已截断]...\n" + content[len(content)-keep:]
-		changed = true
+	}
+	return removed, changed
+}
+
+func elideResponsesText(s string, limit int) (string, bool) {
+	runes := []rune(s)
+	if limit <= 64 || len(runes) <= limit {
+		return s, false
+	}
+	head := limit * 3 / 4
+	tail := limit - head
+	return string(runes[:head]) + responsesContextTextElisionMarker + string(runes[len(runes)-tail:]), true
+}
+
+func elideResponsesTextFields(value any, limit int) bool {
+	changed := false
+	switch v := value.(type) {
+	case []any:
+		for _, entry := range v {
+			if elideResponsesTextFields(entry, limit) {
+				changed = true
+			}
+		}
+	case map[string]any:
+		for _, key := range slices.Sorted(maps.Keys(v)) {
+			child := v[key]
+			switch key {
+			case "image_url", "data", "file_data", "url", "encrypted_content":
+				continue
+			case "text", "arguments", "output", "input", "content":
+				if s, ok := child.(string); ok {
+					if next, didElide := elideResponsesText(s, limit); didElide {
+						v[key] = next
+						changed = true
+					}
+					continue
+				}
+			}
+			if elideResponsesTextFields(child, limit) {
+				changed = true
+			}
+		}
 	}
 	return changed
 }
 
-func truncateResponsesInputForContextRetry(body []byte, maxTokens int, model string) ([]byte, bool) {
+func elideResponsesItems(items []any, limit int) bool {
+	changed := false
+	for _, item := range items {
+		if elideResponsesTextFields(item, limit) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func responsesTurnGroups(items []any) [][]any {
+	if len(items) == 0 {
+		return nil
+	}
+	groups := make([][]any, 0)
+	start := 0
+	for i := 1; i < len(items); i++ {
+		if responsesItemIsUserMessage(items[i]) {
+			groups = append(groups, items[start:i])
+			start = i
+		}
+	}
+	return append(groups, items[start:])
+}
+
+func assembleResponsesInput(pinned []any, groups [][]any) []any {
+	input := make([]any, 0, len(pinned))
+	input = append(input, pinned...)
+	for _, group := range groups {
+		input = append(input, group...)
+	}
+	return input
+}
+
+func responsesPairedItemIndices(items []any, index int) []int {
+	m, ok := items[index].(map[string]any)
+	if !ok {
+		return []int{index}
+	}
+	callID := responsesItemCallID(items[index])
+	itemType, _ := m["type"].(string)
+	if callID == "" || (!strings.HasSuffix(itemType, "_call") && !strings.HasSuffix(itemType, "_output")) {
+		return []int{index}
+	}
+	indices := []int{index}
+	for i, candidate := range items {
+		if i == index {
+			continue
+		}
+		cm, ok := candidate.(map[string]any)
+		if !ok {
+			continue
+		}
+		candidateCallID, _ := cm["call_id"].(string)
+		candidateType, _ := cm["type"].(string)
+		if candidateCallID == callID &&
+			(strings.HasSuffix(candidateType, "_call") || strings.HasSuffix(candidateType, "_output")) {
+			indices = append(indices, i)
+		}
+	}
+	slices.Sort(indices)
+	return indices
+}
+
+func removeResponsesIndices(items []any, indices []int) []any {
+	for i := len(indices) - 1; i >= 0; i-- {
+		index := indices[i]
+		items = append(items[:index], items[index+1:]...)
+	}
+	return items
+}
+
+func dropOldestResponsesHistory(items []any, pinned int, target int, model string) ([]any, bool) {
+	changed := false
+	for responsesInputTokenEstimate(model, items) > target {
+		lastUser := -1
+		for i := pinned; i < len(items); i++ {
+			if responsesItemIsUserMessage(items[i]) {
+				lastUser = i
+			}
+		}
+		removed := false
+		for i := pinned; i < len(items)-1; i++ {
+			if i == lastUser {
+				continue
+			}
+			unit := responsesPairedItemIndices(items, i)
+			protected := false
+			for _, index := range unit {
+				if index < pinned || index == lastUser || index == len(items)-1 {
+					protected = true
+					break
+				}
+			}
+			if protected {
+				continue
+			}
+			items = removeResponsesIndices(items, unit)
+			changed = true
+			removed = true
+			break
+		}
+		if !removed {
+			break
+		}
+	}
+	return items, changed
+}
+
+// truncateResponsesInputForContextRetry preserves leading instructions and the
+// latest user turn, then removes the oldest complete turns until the calibrated
+// estimate fits the target. Tool call/output pairs stay together; only when
+// the latest turn alone is too large are oversized text fields elided.
+func truncateResponsesInputForContextRetry(body []byte, maxTokens int, requestedTokens int, model string) ([]byte, int, int, bool) {
 	var reqMap map[string]any
 	if err := common.Unmarshal(body, &reqMap); err != nil {
-		return body, false
+		return body, 0, 0, false
 	}
 	input, ok := reqMap["input"].([]any)
 	if !ok || len(input) == 0 {
-		return body, false
+		return body, 0, 0, false
 	}
+
+	fixedTokens := responsesFixedRequestTokens(reqMap, model)
+	beforeLocal := fixedTokens + responsesInputTokenEstimate(model, input)
+	if beforeLocal <= 0 {
+		return body, 0, 0, false
+	}
+	scale := 1.0
+	if requestedTokens > 0 {
+		scale = float64(requestedTokens) / float64(beforeLocal)
+	}
+	reported := func(tokens int) int {
+		return int(float64(tokens) * scale)
+	}
+	targetLocal := int(float64(maxTokens) * responsesContextTruncateTargetRatio / scale)
+	if float64(fixedTokens)*scale >= float64(maxTokens) {
+		return body, reported(beforeLocal), reported(beforeLocal), false
+	}
+	inputTarget := max(1, targetLocal-fixedTokens)
+
+	pinnedCount := responsesPinnedInputCount(input)
+	pinned := input[:pinnedCount]
+	history := input[pinnedCount:]
 	changed := false
-	if truncateResponsesMessageString(input, maxTokens, model) {
+	if _, didStrip := stripResponsesImagesExceptLast(history); didStrip {
 		changed = true
 	}
-	targetItems := int(float64(maxTokens) * 0.7)
-	for len(input) > 1 && len(input)*12000 > targetItems {
-		input = input[1:]
+
+	groups := responsesTurnGroups(history)
+	for responsesInputTokenEstimate(model, assembleResponsesInput(pinned, groups)) > inputTarget && len(groups) > 1 {
+		groups = groups[1:]
 		changed = true
 	}
-	if !changed {
-		return body, false
+	input = assembleResponsesInput(pinned, groups)
+	if !changed && responsesInputTokenEstimate(model, input) <= inputTarget && len(groups) > 1 {
+		groups = groups[1:]
+		input = assembleResponsesInput(pinned, groups)
+		changed = true
+	}
+
+	total := responsesInputTokenEstimate(model, input)
+	if total > inputTarget {
+		for _, limit := range []int{responsesContextTextRuneCap, 20000, 8000, 2000, 500} {
+			if elideResponsesItems(input[pinnedCount:], limit) {
+				changed = true
+			}
+			total = responsesInputTokenEstimate(model, input)
+			if total <= inputTarget {
+				break
+			}
+		}
+	}
+
+	if total > inputTarget {
+		var dropped bool
+		input, dropped = dropOldestResponsesHistory(input, pinnedCount, inputTarget, model)
+		if dropped {
+			changed = true
+			total = responsesInputTokenEstimate(model, input)
+		}
+	}
+
+	if !changed || total >= beforeLocal {
+		return body, reported(beforeLocal), reported(beforeLocal), false
 	}
 	reqMap["input"] = input
 	out, err := common.Marshal(reqMap)
 	if err != nil {
-		return body, false
+		return body, reported(beforeLocal), reported(beforeLocal), false
 	}
-	return out, true
+	return out, reported(beforeLocal), reported(total), true
+}
+
+// tryResponsesContextOverflowRecovery retries an overlong Responses request
+// once on the same channel. The recovery marker is scoped to this HTTP
+// request, so later turns in the same client session can recover again.
+func tryResponsesContextOverflowRecovery(
+	c *gin.Context,
+	info *relaycommon.RelayInfo,
+	adaptor channel.Adaptor,
+	body []byte,
+	apiErr *types.NewAPIError,
+) (*http.Response, *types.NewAPIError) {
+	if !appconstant.ContextOverflowAutoRecovery || info == nil || apiErr == nil ||
+		c.GetBool(responsesContextOverflowRecoveredKey) {
+		return nil, nil
+	}
+	maxTokens, ok := parseResponsesContextOverflowMaxTokens(apiErr.Error())
+	if !ok {
+		return nil, nil
+	}
+	model := info.UpstreamModelName
+	if model == "" {
+		model = info.OriginModelName
+	}
+	requestedTokens := parseResponsesContextOverflowReportedTokens(apiErr.Error())
+	newBody, before, after, changed := truncateResponsesInputForContextRetry(body, maxTokens, requestedTokens, model)
+	if !changed {
+		return nil, nil
+	}
+
+	c.Set(responsesContextOverflowRecoveredKey, true)
+	c.Header("X-Context-Truncated", fmt.Sprintf("%d->%d", before, after))
+	logMessage := fmt.Sprintf(
+		"responses handler auto-recovery: context overflow (limit %d tokens, reported %d), estimated input %d -> %d tokens",
+		maxTokens, requestedTokens, before, after,
+	)
+	return retryResponsesRequest(c, info, adaptor, newBody, logMessage)
 }
 
 const responsesOmittedToolOutputPlaceholder = "[工具调用结果已省略]"
@@ -800,22 +1218,11 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 							}
 							if retryErr != nil {
 								newAPIError = retryErr
-								model := info.UpstreamModelName
-								if model == "" {
-									model = info.OriginModelName
-								}
-								if maxTokens, ok := parseResponsesContextOverflowMaxTokens(newAPIError.Error()); ok {
-									if newBody2, changed2 := truncateResponsesInputForContextRetry(newBody, maxTokens, model); changed2 {
-										c.Header("X-Context-Truncated", "responses")
-										retryResp2, retryErr2 := retryResponsesRequest(c, info, adaptor, newBody2, "responses handler auto-recovery: removed unsupported images, then truncated input context and retried upstream once")
-										if retryResp2 != nil && retryErr2 == nil {
-											httpResp = retryResp2
-											goto RESPONSE_OK
-										}
-										if retryErr2 != nil {
-											newAPIError = retryErr2
-										}
-									}
+								if retryResp2, retryErr2 := tryResponsesContextOverflowRecovery(c, info, adaptor, newBody, newAPIError); retryResp2 != nil && retryErr2 == nil {
+									httpResp = retryResp2
+									goto RESPONSE_OK
+								} else if retryErr2 != nil {
+									newAPIError = retryErr2
 								}
 								// 图片剥离后重试仍可能报 tool 配对缺失，
 								// 再清洗一次 function_call/function_call_output 配对
@@ -831,6 +1238,12 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 								}
 							}
 						}
+					}
+					if retryResp, retryErr := tryResponsesContextOverflowRecovery(c, info, adaptor, rawBody, newAPIError); retryResp != nil && retryErr == nil {
+						httpResp = retryResp
+						goto RESPONSE_OK
+					} else if retryErr != nil {
+						newAPIError = retryErr
 					}
 				}
 			}
